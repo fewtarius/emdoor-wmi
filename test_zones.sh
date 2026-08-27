@@ -41,10 +41,10 @@ heading "Identifying keyboard zones"
 #   zone4 = keyboard right quadrant
 KEYBOARD=(zone1 zone2 zone3 zone4)
 COLOURS=(
-    "255 0 0   red"
-    "0 255 0   green"
-    "0 0 255   blue"
-    "255 255 0 yellow"
+    "255 0 0:red"
+    "0 255 0:green"
+    "0 0 255:blue"
+    "255 255 0:yellow"
 )
 LABELS=(
     "left quad"
@@ -55,8 +55,8 @@ LABELS=(
 for i in 0 1 2 3; do
     zone=${KEYBOARD[$i]}
     colour=${COLOURS[$i]}
-    name=${colour##* }
-    rgb=${colour%% *}
+    name=${colour##*:}
+    rgb=${colour%%:*}
     label=${LABELS[$i]}
     # Turn the rest off
     for z in "${KEYBOARD[@]}"; do
@@ -75,8 +75,8 @@ heading "Identifying chassis bars"
 for z in "${KEYBOARD[@]}"; do
     set_color "0" "0" "0" "$z"
 done
-set_color "255 0 255" bar-left
-set_color "0 255 255" bar-right
+set_color 255 0 255 bar-left
+set_color 0 255 255 bar-right
 printf 'bar-left is magenta, bar-right is cyan - press enter to restore.\n'
 read -r
 
