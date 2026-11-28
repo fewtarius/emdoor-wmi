@@ -60,6 +60,10 @@
 #include <linux/power_supply.h>
 #include <linux/types.h>
 #include <linux/wmi.h>
+#include <linux/kmemleak.h>
+#include <linux/slab.h>
+
+#include "epwr-fixed.h"
 
 MODULE_DESCRIPTION("EmdAcpi power, fan, charge, and six-zone RGB driver (Nimo, Xuanpai, MetaMech)");
 MODULE_AUTHOR("fewtarius");
@@ -115,23 +119,28 @@ static int emd_dmi_check(void)
 
 /*
  * All control goes through the embedded controller at I/O ports 0x62/0x66
- * (the standard ACPI EC). The EC's OperationRegion exposes these fields:
+ * (the standard ACPI EC). The EC's OperationRegion(ECF2) exposes these:
  *
- *   PWMD (0x7C)  Power mode (1=quiet, 2=balance, 3=performance)
- *   TLID (0x32)  Fan mode (1=auto, 2=max)
+ *   PWMD (0x7C)  Power mode the firmware last applied (read-only in
+ *                practice: E004 writes it from ECPM, see emd_power_init)
+ *   TLID (0x32)  Fan mode argument (1=auto, 2=max)
  *   XXTT (0x30)  Fan control arm (write 0x11 before TLID)
  *   FN1H (0x76)  Fan 1 RPM high byte
  *   FN1L (0x77)  Fan 1 RPM low byte
- *   ECWR (0x78)  Power-limit refresh trigger (E004)
+ *   FN2H (0x79)  Fan 2 RPM high byte
+ *   FN2L (0x7A)  Fan 2 RPM low byte
  *   MICP (0xBB)  Min charge percent
  *   MXCP (0xBC)  Max charge percent
+ *
+ * There is no ECWR at 0x78. The AML name ECWR belongs to
+ * OperationRegion(ECMM, SystemMemory, 0xFEFF0400, 0x100) at offset 0x80,
+ * not to EC RAM; ECF2 has a gap between FN1L (0x77) and 0x79. EC RAM 0x78
+ * is writable but nothing in the firmware reads it.
  */
-#define EMD_EC_REG_PWMD			0x7C
 #define EMD_EC_REG_TLID			0x32
 #define EMD_EC_REG_XXTT			0x30
 #define EMD_EC_REG_FN1H			0x76
 #define EMD_EC_REG_FN1L			0x77
-#define EMD_EC_REG_ECWR			0x78
 /*
  * Charge-threshold registers. The DSDT's OperationRegion(ECF2) field
  * declaration (DSDT.dsl around line 8766) names 0xBB as MXCP (max charge
@@ -286,25 +295,136 @@ struct emd_power_priv {
 	struct device *profile_dev;
 };
 
+/* ------------------------------------------------------------------------- */
+/* Power mode (fixed copy of the firmware's WMCC)                             */
+/* ------------------------------------------------------------------------- */
+
 /*
- * platform_profile handlers.
+ * Power mode lives in the AML integer ECPM, not in EC RAM. The firmware's
+ * own setter is \_SB.EWMI.WMCC ("SetOemPowerSwitch"); it stores the mode in
+ * ECPM and then calls E004, which applies the AMD power limits for that mode
+ * and mirrors the value into EC PWMD (0x7C).
  *
- * Reads/writes the EC PWMD register directly. The EC firmware watches
- * this register and re-tunes PL1/PL2/PL3 limits when it changes; we
- * additionally pulse ECWR (0x78) so any manual PL overrides via the
- * CMS mailbox take effect immediately.
+ * Writing PWMD directly does nothing. E004 ends with "PWMD = ECPM", so PWMD
+ * is an output the firmware publishes, not an input: every write we make
+ * there is overwritten by the next E004 (EC availability at boot/resume,
+ * battery events, lid). With ECPM unchanged the limits never move. Measured
+ * on an N161L: peak package power under a 24-thread load was 159-160 W in
+ * all three profiles, matching E004's Performance table, while PWMD
+ * obediently read back 1, 2 and 3.
+ *
+ * ECPM is only ever assigned inside WMCC and WMBF, and both declare
+ *   CreateField (Local0, 0x20, 0x3F, RES3)
+ * which is 63 bits at bit offset 32 of an 8-byte buffer. Linux ACPICA
+ * rejects the method with AE_AML_BUFFER_LIMIT before any case body runs, so
+ * on Linux ECPM is pinned at its declared default of 3 (Performance) and no
+ * profile change can take effect.
+ *
+ * Fix: load aml/epwr-fixed.asl as an SSDT, which adds \_SB.EWMI.EPWR, a copy
+ * of WMCC with that one field length corrected. The firmware's WMCC is left
+ * untouched, nothing is written to the BIOS, and the table stays loaded until
+ * reboot. Approach from nimo-wmi, credited in README.
+ *
+ * EPWR is used unconditionally; WMCC is never evaluated. Probing WMCC to see
+ * whether a BIOS has been fixed is not worth it: the probe itself is what
+ * makes ACPICA log "ACPI BIOS Error" on every boot, and EPWR is a faithful
+ * copy of WMCC, so it is equally correct on firmware where WMCC parses. The
+ * cost is that a BIOS which changes power-mode semantics (rather than just
+ * fixing the field length) needs aml/epwr-fixed.asl regenerated, the same way
+ * the EC register map already does.
  */
+#define EMD_EPWR_PATH		"\\_SB.EWMI.EPWR"	/* aml/epwr-fixed.asl */
+/* Function codes, unchanged from the WMCC this method replaces. */
+#define EMD_POWER_SET		1
+#define EMD_POWER_GET		2
+
+/*
+ * Call EPWR. Returns the mode the firmware reports in @out_mode (bytes 2-3
+ * of the reply; bytes 0-1 are a status word where 0 means success).
+ */
+static acpi_status emd_power_call(u32 func, u32 mode, u16 *out_mode)
+{
+	union acpi_object args[3] = {
+		{ .integer = { ACPI_TYPE_INTEGER, 0 } },
+		{ .integer = { ACPI_TYPE_INTEGER, func } },
+		{ .integer = { ACPI_TYPE_INTEGER, mode } },
+	};
+	struct acpi_object_list arg_list = { ARRAY_SIZE(args), args };
+	struct acpi_buffer output = { ACPI_ALLOCATE_BUFFER, NULL };
+	union acpi_object *obj;
+	acpi_status status;
+
+	status = acpi_evaluate_object(NULL, (acpi_string)EMD_EPWR_PATH,
+				      &arg_list, &output);
+	if (ACPI_FAILURE(status))
+		return status;
+
+	obj = output.pointer;
+	if (!obj || obj->type != ACPI_TYPE_BUFFER || obj->buffer.length < 4) {
+		status = AE_TYPE;
+	} else {
+		u8 *b = obj->buffer.pointer;
+
+		if (b[0] | b[1])
+			status = AE_ERROR;
+		else if (out_mode)
+			*out_mode = b[2] | (b[3] << 8);
+	}
+	kfree(obj);
+	return status;
+}
+
+/*
+ * Load the fixed power-mode method.
+ *
+ * ACPICA keeps using the table memory after acpi_load_table(), so the copy
+ * is never freed; kmemleak is told to ignore it. A driver reload finds EPWR
+ * already present and skips the load. acpi_install_method() is not usable
+ * here: it rejects buffers on some kernels, and replacing WMCC in place would
+ * mean touching the firmware's method.
+ */
+static int emd_power_init(struct device *dev)
+{
+	struct acpi_table_header *table;
+	acpi_status status;
+	u16 mode;
+
+	if (!acpi_has_method(NULL, EMD_EPWR_PATH)) {
+		table = kmemdup(emd_epwr_ssdt, emd_epwr_ssdt_len, GFP_KERNEL);
+		if (!table)
+			return -ENOMEM;
+
+		status = acpi_load_table(table, NULL);
+		if (ACPI_FAILURE(status)) {
+			kfree(table);
+			dev_warn(dev, "loading the fixed power-mode method failed: %s\n",
+				 acpi_format_exception(status));
+			return -ENODEV;
+		}
+		kmemleak_not_leak(table);
+		dev_info(dev, "loaded fixed power-mode method as EPWR\n");
+	}
+
+	status = emd_power_call(EMD_POWER_GET, 0, &mode);
+	if (ACPI_FAILURE(status)) {
+		dev_warn(dev, "EPWR does not work: %s\n",
+			 acpi_format_exception(status));
+		return -ENODEV;
+	}
+
+	dev_info(dev, "power mode via EPWR, current mode=%u\n", mode);
+	return 0;
+}
+
 static int emd_power_profile_get(struct device *dev,
 				 enum platform_profile_option *profile)
 {
-	u8 val;
-	int ret;
+	u16 mode;
 
-	ret = emd_ec_read(dev, EMD_EC_REG_PWMD, &val);
-	if (ret)
-		return ret;
+	if (ACPI_FAILURE(emd_power_call(EMD_POWER_GET, 0, &mode)))
+		return -EIO;
 
-	switch (val) {
+	switch (mode) {
 	case EMD_POWER_PROFILE_PERF:
 		*profile = PLATFORM_PROFILE_PERFORMANCE;
 		break;
@@ -315,7 +435,7 @@ static int emd_power_profile_get(struct device *dev,
 		*profile = PLATFORM_PROFILE_LOW_POWER;
 		break;
 	default:
-		dev_warn(dev, "unknown power-mode value %u\n", val);
+		dev_warn(dev, "unknown power-mode value %u\n", mode);
 		return -EINVAL;
 	}
 	return 0;
@@ -324,8 +444,8 @@ static int emd_power_profile_get(struct device *dev,
 static int emd_power_profile_set(struct device *dev,
 				 enum platform_profile_option profile)
 {
-	u8 val;
-	int ret;
+	u32 val;
+	u16 now;
 
 	switch (profile) {
 	case PLATFORM_PROFILE_LOW_POWER:
@@ -341,12 +461,17 @@ static int emd_power_profile_set(struct device *dev,
 		return -EOPNOTSUPP;
 	}
 
-	ret = emd_ec_write(dev, EMD_EC_REG_PWMD, val);
-	if (ret)
-		return ret;
+	if (ACPI_FAILURE(emd_power_call(EMD_POWER_SET, val, &now)))
+		return -EIO;
 
-	/* Trigger EC E4 interrupt so PL1/PL2/PL3 are re-tuned. */
-	return emd_ec_write(dev, EMD_EC_REG_ECWR, 1);
+	/* The method echoes the mode it stored; reject a silent no-op. */
+	if (now != val) {
+		dev_warn(dev, "power mode %u not accepted (firmware says %u)\n",
+			 val, now);
+		return -EIO;
+	}
+
+	return 0;
 }
 
 static int emd_power_profile_probe(void *drvdata, unsigned long *choices)
@@ -527,7 +652,7 @@ static const struct attribute_group *emd_hwmon_extra_groups[] = {
 static int emd_power_probe(struct platform_device *pdev)
 {
 	struct emd_power_priv *priv;
-	u8 probe_val;
+	bool have_profile;
 	int ret;
 
 	priv = devm_kzalloc(&pdev->dev, sizeof(*priv), GFP_KERNEL);
@@ -536,10 +661,12 @@ static int emd_power_probe(struct platform_device *pdev)
 	priv->dev = &pdev->dev;
 	dev_set_drvdata(&pdev->dev, priv);
 
-	/* Read initial power mode for the boot log. */
-	ret = emd_ec_read(&pdev->dev, EMD_EC_REG_PWMD, &probe_val);
-	if (ret)
-		return ret;
+	/*
+	 * A failure here means power profiles are unavailable, not that the
+	 * EC is dead. Keep going so fan control and the hwmon device still
+	 * register; only platform_profile is skipped.
+	 */
+	have_profile = emd_power_init(&pdev->dev) == 0;
 
 	/*
 	 * Set fan to AUTO on probe. The EC's fan-control register is
@@ -560,15 +687,16 @@ static int emd_power_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->hwmon_dev))
 		return PTR_ERR(priv->hwmon_dev);
 
-	priv->profile_dev = devm_platform_profile_register(
-				&pdev->dev, "epm", priv,
-				&emd_power_profile_ops);
-	if (IS_ERR(priv->profile_dev))
-		return PTR_ERR(priv->profile_dev);
+	if (have_profile) {
+		priv->profile_dev = devm_platform_profile_register(
+					&pdev->dev, "epm", priv,
+					&emd_power_profile_ops);
+		if (IS_ERR(priv->profile_dev))
+			return PTR_ERR(priv->profile_dev);
+	}
 
-	dev_info(&pdev->dev,
-		 "EmdAcpi power bound (current profile=%u, fan=AUTO)\n",
-		 probe_val);
+	dev_info(&pdev->dev, "EmdAcpi power bound (fan=AUTO%s)\n",
+		 have_profile ? "" : ", no power profiles");
 	return 0;
 }
 

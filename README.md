@@ -4,18 +4,17 @@ A Linux kernel module for the Nimo Axis (and other Emdoor EmdAcpi-based laptops)
 
 ## Features
 
-- **Power mode switching** (`platform_profile`) - Switch between performance, balanced, and quiet modes.
+- **Power mode switching** (`platform_profile`) - Switch between performance, balanced, and quiet modes. Each mode applies the firmware's own CPU power limits.
 - **Fan monitoring & control** (`hwmon`) - Read fan RPM and switch between AUTO and MAX modes.
-- **Power limit configuration** (`hwmon`) - Set PL1/PL2/PL3, system total, and GPU power caps in microWatts.
 - **Battery charge thresholds** (`power_supply`) - Cap battery charge at any percentage to preserve battery health.
 - **Per-zone keyboard RGB** (`led-class-multicolor`) - Control 4 keyboard zones plus 2 chassis side bars independently.
-- **RGB animation modes** (`led-class`) - Switch between static, wave, breath, rainbow, reactive, and other effects.
+- **RGB animation modes** (`led-class`) - Switch between always, wave, breath, rainbow, reactive, and other effects.
 
 ## Technical approach
 
-The EmdAcpi firmware exposes hardware controls through ACPI/WMI methods, but 14 of the 15 `WMxx` methods declare a 63-bit `BufferField` at offset `0x20` of an 8-byte argument buffer, which is structurally out-of-bounds. Linux ACPICA rejects the declaration with `AE_AML_BUFFER_LIMIT` before any case body runs and emits a kernel log error every probe; the unreferenced field is dead code and the firmware can't be patched. Rather than evaluating the broken methods, this driver routes around them by talking to the laptop's embedded controller (EC) directly. For the methods we actually need:
+The EmdAcpi firmware exposes hardware controls through ACPI/WMI methods, but 14 of the 15 `WMxx` methods declare a 63-bit `BufferField` at offset `0x20` of an 8-byte argument buffer, which is structurally out-of-bounds. Linux ACPICA rejects the declaration with `AE_AML_BUFFER_LIMIT` before any case body runs and emits a kernel log error every probe; the unreferenced field is dead code and the firmware can't be patched. This driver routes around them in two ways, depending on whether the work can be done without the broken method. For the methods we actually need:
 
-- `WMBF` (power-mode): value lives in the EC `PWMD` register at `OperationRegion` offset `0x7C`. We read/write `PWMD` directly; `WMBF` is never evaluated, so no ACPI errors.
+- `WMCC` / `WMBF` (power mode): **cannot** be replaced with EC IO. The mode lives in the AML integer `ECPM`, and the EC `PWMD` register at offset `0x7C` is an output, not an input - the firmware's `E004` ends with `PWMD = ECPM`, so anything written to `PWMD` is overwritten by the next `E004` while the power limits stay where they were. `ECPM` is only ever assigned inside `WMCC` and `WMBF`, and both are broken, so on Linux the mode is stuck at its declared default of 3 (Performance). Instead the driver loads `aml/epwr-fixed.asl` as an SSDT, which adds `\_SB.EWMI.EPWR`: a copy of `WMCC` with that single field length corrected. The firmware's method is left alone and nothing is written to the BIOS. `WMCC` and `WMBF` are never evaluated, so there are no ACPI errors.
 - `WMDD` (battery charge ratio): EC's `MICP`/`MXCP` registers at offsets `0xBB`/`0xBC` carry the same values. We read/write those directly.
 - `WMDA` (keyboard): declares a 0x50-byte local buffer so the bogus `BufferField` sits inside the buffer instead of past the end. `WMDA` parses cleanly; we evaluate it via `wmidev_evaluate_method()`.
 
@@ -37,13 +36,19 @@ DMI whitelist gates the bind at module init. `force_load=1` skips it for diagnos
 
 ### Power mode (`platform_profile`)
 
-Three profiles: `low-power`, `balanced`, `performance`. The driver reads/writes EC `PWMD` (0x7C) directly. After every successful write, it pulses EC `ECWR` (0x78) so the EC re-applies PL1/PL2/PL3 limits for the new mode.
+Three profiles: `low-power`, `balanced`, `performance`. The driver calls `\_SB.EWMI.EPWR`, the fixed copy of the firmware's own `WMCC`, which stores the mode in `ECPM` and runs `E004` to apply the matching AMD power limits.
 
-| ECPM | Profile |
-| --- | --- |
-| 1 | Performance |
-| 2 | Balanced |
-| 3 | Power Saver (Quiet) |
+| `ECPM` | Profile | On AC: STAPM / fast PPT / slow PPT |
+| --- | --- | --- |
+| 1 | `low-power` (Quiet) | 55 W / 81 W / 70 W |
+| 2 | `balanced` | 90 W / 115 W / 100 W |
+| 3 | `performance` | 132 W / 160 W / 154 W |
+
+`E004` scales the Performance limits down when the battery is below 50 % and again below 20 %, and picks different values on battery.
+
+Measured on an N161L with a 24-thread load, cooling between runs: 159 W peak package power in `performance`, 114 W in `balanced`, 59 W in `low-power`. Before the EPWR overlay all three read 159-160 W regardless of the profile written.
+
+The SSDT is loaded once at probe and stays loaded until reboot, so unloading and reloading the module reuses it. `epwr-fixed.h` is committed generated from `aml/epwr-fixed.asl`; run `aml/build.sh` after editing the `.asl`.
 
 ### Fan control (`hwmon`)
 
@@ -56,11 +61,13 @@ Three profiles: `low-power`, `balanced`, `performance`. The driver reads/writes 
 
 On probe the driver forces fan mode to AUTO. EC's `TLID` register is undefined at first power-on; the BIOS leaves it at MAX. Forcing AUTO eliminates the boot-time mismatch between firmware idle behaviour and the value visible through `fan_mode`.
 
-### Power limits (`hwmon`)
+### Power limits (`hwmon`) - not working
 
-`power[1-6]_cap` write-only, microWatts (the EC CMS mailbox takes milliwatts; the driver divides on write). Reads return `EINVAL`.
+`power[1-6]_cap` write-only, microWatts. **These currently have no effect.** Writes return success and the values are accepted, but package power does not change: capping `power1_cap` at 60 W on an N161L still measured 159 W peak under a 24-thread load, identical to uncapped.
 
-| `hwmon` attr | EC register | Meaning |
+The sub-code map is right - `0x05`/`0x06`/`0x07`/`0x2E`/`0x32` are exactly what the firmware's `E002` uses - but the transport is not. `E002` calls `ALIB (0x0C, buffer)`, which is a message-based interface into the AMD SMU mailbox (`OperationRegion(A001, SystemIO, 0x80, 0x04)`, then a SystemMemory region at the AGRB base). The driver instead writes ports `0x72`/`0x73`, which are `CMS0`/`CMS1`, the EC's own mailbox used by `CMSW` for unrelated settings. Nothing on the other end is listening for power limits.
+
+| `hwmon` attr | sub-code | Meaning |
 | --- | --- | --- |
 | `power1_cap` | 0x05 | PL1 (sustained) |
 | `power2_cap` | 0x06 | PL2 (short turbo) |
@@ -69,7 +76,7 @@ On probe the driver forces fan mode to AUTO. EC's `TLID` register is undefined a
 | `power5_cap` | 0x32 | SYS_PL (system total) |
 | `power6_cap` | 0x13 | GPU_PL |
 
-CMS mailbox protocol: `outb(0x0C, 0x72) -> outb(reg, 0x73) -> outl(value, 0x73)` with small udelay between each step. The driver does this internally.
+Note that the profile switch already sets all of these for you: `E004` writes the whole table for the selected mode (see [Power mode](#power-mode-platform_profile)). Manual caps would only be needed to deviate from the firmware's numbers, and any cap is also re-applied over by the next `E004`. Fixing the transport means implementing the SMU mailbox, which spins waiting for the SMU to ack; a wrong message id can hang the call. Tracked separately.
 
 ### Battery charge thresholds (`power_supply`)
 
@@ -200,7 +207,9 @@ sudo dmesg -w | grep -E 'emdoor|EmdAcpi'
 
 | Message | Meaning |
 | --- | --- |
-| `EmdAcpi power bound (current profile=N, fan=AUTO)` | EC IO working; PWMD was N, fan forced to AUTO |
+| `loaded fixed power-mode method as EPWR` | SSDT accepted; power mode now writable |
+| `power mode via EPWR, current mode=N` | EPWR answers; N is the mode `ECPM` holds |
+| `EmdAcpi power bound (fan=AUTO)` | Power subsystem up, fan forced to AUTO |
 | `EmdAcpi charge control attached to BAT0` | Charge threshold extension registered |
 | `EmdAcpi keyboard backlight bound (type=4zone max=0 mode=always)` | Keyboard WMI driver bound |
 | No ACPI BIOS Errors at probe | Confirmed: driver doesn't evaluate broken WMI methods |
@@ -209,7 +218,7 @@ If `EmdAcpi power bound` doesn't appear, the DMI whitelist didn't match - try `f
 
 ## EC register map
 
-Authoritative source: `/home/deck/control/analysis/EC-RAM-MAP.md` (DSDT line 8680, `OperationRegion (ECF2, EmbeddedControl, Zero, 0xFF)`).
+Authoritative source: the `OperationRegion (ECF2, EmbeddedControl, Zero, 0xFF)` field declaration in `../acpi_dump/DSDT.dsl`.
 
 Registers the driver uses:
 
@@ -218,12 +227,18 @@ Registers the driver uses:
 | 0x30 | XXTT | Fan control arm (write 0x11 before TLID) |
 | 0x32 | TLID | Fan mode (1=AUTO, 2=MAX) |
 | 0x76/0x77 | FN1H/FN1L | Fan 1 RPM |
-| 0x78 | ECWR | Power-limit refresh trigger |
-| 0x7C | PWMD | Power mode (1=perf, 2=bal, 3=quiet) |
-| 0xBB | MICP | Min charge percent |
-| 0xBC | MXCP | Max charge percent |
+| 0x79/0x7A | FN2H/FN2L | Fan 2 RPM |
+| 0x7C | PWMD | Power mode the firmware applied (1=quiet, 2=balanced, 3=performance) |
+| 0xBB | MXCP | Max charge percent |
+| 0xBC | MICP | Min charge percent |
 
-CMS mailbox ports (for `power[1-6]_cap`): cmd 0x72, data 0x73, ALIB command 0x0C.
+`PWMD` is published by the firmware, not consumed by it: `E004` ends with `PWMD = ECPM`. Read it to see what the firmware is doing, never write it.
+
+There is no `ECWR` in EC RAM. The AML name `ECWR` lives in `OperationRegion (ECMM, SystemMemory, 0xFEFF0400, 0x100)` at offset `0x80`. `ECF2` has a gap between `FN1L` (0x77) and `Offset (0x79)`; offset 0x78 is writable but unread by the firmware.
+
+## Credits
+
+- **[nimo-axis-linux-fixes](https://github.com/Andycodeman/nimo-axis-linux-fixes)** (`Andycodeman`, `nimo-wmi`, GPL-2.0-or-later) for the power-mode fixes.
 
 ## License
 

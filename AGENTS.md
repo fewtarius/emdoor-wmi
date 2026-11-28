@@ -21,6 +21,9 @@ emdoor-wmi.c          single source file, all 3 subsystem drivers
 Makefile              kbuild entry point
 test_zones.sh         interactive keyboard zone identifier
 README.md             user-facing: what it does, sysfs paths, build, load
+epwr-fixed.h          generated AML for the power-mode overlay (do not edit)
+aml/epwr-fixed.asl    source for epwr-fixed.h
+aml/build.sh          iasl + xxd; run after editing the .asl
 
 ../ecwmi/ecwmi.c      ECWR trigger + raw PWMD/TLID sysfs
 ../ecwmi/Makefile
@@ -60,19 +63,32 @@ Three modules in one: power + charge are platform drivers backed by `platform_de
 
 ## EC Registers
 
-Authoritative source: `../analysis/EC-RAM-MAP.md` (DSDT line 8680). Registers the driver touches:
+Authoritative source: the `OperationRegion(ECF2, EmbeddedControl, Zero, 0xFF)`
+field declaration in `../acpi_dump/DSDT.dsl`. `../analysis/EC-RAM-MAP.md` is an
+early annotation and gets some names wrong; trust the DSDT. Registers the driver
+touches:
 
 | Offset | Name | Purpose |
 | --- | --- | --- |
 | 0x30 | XXTT | Fan control arm; write 0x11 before TLID |
 | 0x32 | TLID | Fan mode (1=AUTO, 2=MAX) |
 | 0x76/0x77 | FN1H/FN1L | Fan 1 RPM (big-endian) |
-| 0x78 | ECWR | Power-limit refresh trigger |
-| 0x7C | PWMD | Power mode (1=quiet, 2=balance, 3=perf) |
+| 0x79/0x7A | FN2H/FN2L | Fan 2 RPM (big-endian) |
+| 0x7C | PWMD | Power mode the firmware applied (1=quiet, 2=balance, 3=perf). Read-only in practice. |
 | 0xBB | MXCP | Max charge percent (firmware enforces MICP = MXCP - 1) |
 | 0xBC | MICP | Min charge percent |
 
-CMS mailbox (for `power[1-6]_cap`): cmd port 0x72, data port 0x73, ALIB command 0x0C. Sequence: `outb(0x0C, 0x72) -> udelay(1) -> outb(reg, 0x73) -> udelay(1) -> outl(value, 0x73) -> udelay(10)`.
+There is no ECWR in EC RAM. The AML name `ECWR` is in
+`OperationRegion(ECMM, SystemMemory, 0xFEFF0400, 0x100)` at offset `0x80`, not
+in `ECF2`, which gaps from `FN1L` (0x77) to `Offset (0x79)`. EC RAM 0x78 is
+writable and reads back what you put there, but nothing in the firmware reads
+it. An earlier version of this driver pulsed 0x78 believing it re-tuned the
+power limits; it did nothing.
+
+CMS mailbox (for `power[1-6]_cap`): cmd port 0x72, data port 0x73, ALIB command
+0x0C. Sequence: `outb(0x0C, 0x72) -> udelay(1) -> outb(reg, 0x73) -> udelay(1) -> outl(value, 0x73) -> udelay(10)`.
+Ports 0x72/0x73 are `CMS0`/`CMS1` (`OperationRegion(DEB0, SystemIO, 0x72, 0x02)`),
+which is the EC's own mailbox. See "Power limits are broken" below.
 
 The DSDT's `OperationRegion(ECF2)` field declaration (around line 8766) names
 0xBB as MXCP and 0xBC as MICP. The firmware's WMDD method mirrors this:
@@ -82,12 +98,67 @@ Empirical check: `echo 100 | sudo tee /sys/class/power_supply/BAT0/charge_contro
 must leave `ectool -r 0xBB` = 100 and `ectool -r 0xBC` = 99. If the values
 are inverted, the driver has regressed to the wrong mapping.
 
-## Why EC IO Only
+## Power mode: the EPWR overlay
+
+Power mode cannot be done with EC IO. The mode lives in the AML integer `ECPM`
+(`Name (ECPM, 0x03)`), and `E004` ends with `PWMD = ECPM`: PWMD is an output the
+firmware publishes. Writing PWMD changes the number you read back and nothing
+else. `ECPM` is assigned only inside `WMCC` and `WMBF`, and both are broken, so
+on Linux `ECPM` is pinned at its default 3 (Performance) forever.
+
+`emd_power_init()` loads `aml/epwr-fixed.asl` (embedded as `epwr-fixed.h`) with
+`acpi_load_table()`. It adds `\_SB.EWMI.EPWR`, a copy of `WMCC` with the single
+bad field length corrected, and drops the `Debug =` write so profile reads don't
+spam the ACPI debug object. `WMCC` and `WMBF` are never evaluated.
+
+Regenerate the header with `aml/build.sh` after editing the `.asl`. The header
+is committed so DKMS builds don't need `iasl`.
+
+Do not add a `WMCC` probe to "use the firmware's method when the BIOS is fixed".
+The probe is exactly what makes ACPICA log `ACPI BIOS Error` on every boot, and
+EPWR is a faithful copy, so it is equally correct on fixed firmware.
+
+The table `E004` applies, on AC:
+
+| `ECPM` | Profile | STAPM / fast PPT / slow PPT |
+| --- | --- | --- |
+| 1 | low-power | 55 / 81 / 70 W |
+| 2 | balanced | 90 / 115 / 100 W |
+| 3 | performance | 132 / 160 / 154 W |
+
+Empirical check, 24-thread load, cooling between runs: `performance` must peak
+around 159 W, `balanced` around 114 W, `low-power` around 59 W. If all three
+read ~159 W, the overlay is not loading and the driver is back to writing PWMD.
+
+```bash
+P=/sys/class/platform-profile/platform-profile-0/profile
+PW=$(ls /sys/class/hwmon/hwmon*/power1_average | head -1)   # k10temp PPT
+for m in performance low-power balanced; do
+  echo $m | sudo tee $P >/dev/null
+  for i in $(seq 1 24); do timeout 9 bash -c 'while :; do :; done' & done
+  sleep 4; peak=0
+  for i in $(seq 1 10); do v=$(cat $PW); [ "$v" -gt "$peak" ] && peak=$v; sleep .5; done
+  echo "$m: $((peak/1000000))W"; wait
+done
+```
+
+## Power limits are broken
+
+`power[1-6]_cap` writes succeed and do nothing. Capping `power1_cap` at 60 W
+still measures 159 W under load. The sub-code map (0x05/0x06/0x07/0x2E/0x32)
+matches the firmware's `E002`, but `E002` reaches them through `ALIB (0x0C,
+buffer)`, which is a message interface into the AMD SMU mailbox
+(`OperationRegion(A001, SystemIO, 0x80, 0x04)`, then a SystemMemory region at
+the AGRB base). The driver writes CMS0/CMS1 instead, where nothing is listening
+for power limits. Fixing this means implementing the SMU mailbox: `A018` spins
+on a handshake, so a wrong message id hangs. Not yet done.
+
+## Why EC IO Elsewhere
 
 The EmdAcpi `WMxx` methods declare a 63-bit `BufferField` at offset `0x20` of an 8-byte buffer - structurally out of bounds. Linux ACPICA rejects with `AE_AML_BUFFER_LIMIT`, generating an `ACPI BIOS Error` log every probe. We cannot patch the BIOS.
 
 We route around the broken methods:
-- `WMBF` (power-mode): value is at EC PWMD (0x7C). Driver writes/reads PWMD directly; `WMBF` is never evaluated.
+- `WMCC`/`WMBF` (power-mode): no EC equivalent exists. Fixed AML overlay, see above.
 - `WMDD` (charge ratio): EC's MICP/MXCP (0xBC/0xBB) carry the same values. Direct EC IO.
 - `WMDA` (keyboard): well-formed (0x50-byte local buffer). Evaluated via `wmidev_evaluate_method()`.
 
@@ -225,7 +296,9 @@ sudo dmesg -w | grep -E 'emdoor|EmdAcpi|ecwmi'
 
 | Message | Meaning |
 | --- | --- |
-| `EmdAcpi power bound (current profile=N, fan=AUTO)` | EC IO working |
+| `loaded fixed power-mode method as EPWR` | SSDT accepted |
+| `power mode via EPWR, current mode=N` | EPWR answers; N is what ECPM holds |
+| `EmdAcpi power bound (fan=AUTO)` | Power subsystem up |
 | `EmdAcpi charge control attached to BAT0` | Extension registered |
 | `EmdAcpi keyboard backlight bound (type=4zone max=0 mode=always)` | Keyboard bound |
 | No `ACPI BIOS Error` at probe | Confirmed: broken WMI methods not evaluated |
@@ -260,10 +333,12 @@ emdoor-wmi: <subsystem>: <one-line description>
 
 | Don't | Why | Do |
 | --- | --- | --- |
-| Probe broken WMI methods | Generates `ACPI BIOS Error` every probe | Use EC IO directly for power and charge; only WMDA is well-formed |
+| Probe broken WMI methods | Generates `ACPI BIOS Error` every probe | Use EC IO for charge; only WMDA is well-formed. Power mode uses the EPWR overlay |
+| Write EC PWMD (0x7C) to change power mode | `E004` ends with `PWMD = ECPM`, so it is an output; the write is cosmetic and gets overwritten | Call EPWR, which writes `ECPM` and runs `E004` |
+| Pulse EC RAM 0x78 as "ECWR" | `ECWR` is in `ECMM` (SystemMemory), not EC RAM; nothing reads offset 0x78 | Don't. There is no EC-side power-limit refresh |
 | Use a WMI GUID path as the primary sysfs target | Breaks userspace tools that look in `/sys/class/...` | Use hwmon / power_supply / platform_profile / led-class paths |
 | Add `force_load=1` to persistent config | Whitelist exists for a reason | Add DMI entry for new vendors |
-| Patch the BIOS | Out of scope | Route around the AML bug |
+| Patch the BIOS | Out of scope | Load a fixed copy under a new name (`EPWR`), leave `WMCC` alone |
 | Touch hardware in `remove` | Cannot recover state | Set `removing = true`, leave hardware alone |
 | Set `mc->led_cdev.brightness = 0` at init | Subsequent writes become no-op | Use `brightness = 1`; comment why |
 | Use the FACS all-zones selector (0x0F) | Re-arms LLBR channel, bleeds into side bars | Per-zone writes keep channels isolated |
