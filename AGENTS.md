@@ -43,10 +43,9 @@ Why one source file? The three subsystems share EC IO helpers (`emd_ec_read`/`wr
 ```
 emdoor-wmi.ko
 ├── emdoor-power          platform_device `emdoor-power`
-│   ├── platform_profile  /sys/class/platform_profile/platform-profile-0/
+│   ├── platform_profile  /sys/class/platform-profile/platform-profile-0/
 │   └── hwmon `emdoor_fan`
-│       ├── fan1_input, fan_mode (RO/RW)
-│       └── power[1-6]_cap (WO, microWatts via CMS mailbox)
+│       └── fan1_input, fan_mode (RO/RW)
 │
 ├── emdoor-charge         platform_device `emdoor-charge`
 │   └── power_supply ext on ACPI BAT0/1/2/3/4
@@ -85,10 +84,10 @@ writable and reads back what you put there, but nothing in the firmware reads
 it. An earlier version of this driver pulsed 0x78 believing it re-tuned the
 power limits; it did nothing.
 
-CMS mailbox (for `power[1-6]_cap`): cmd port 0x72, data port 0x73, ALIB command
-0x0C. Sequence: `outb(0x0C, 0x72) -> udelay(1) -> outb(reg, 0x73) -> udelay(1) -> outl(value, 0x73) -> udelay(10)`.
-Ports 0x72/0x73 are `CMS0`/`CMS1` (`OperationRegion(DEB0, SystemIO, 0x72, 0x02)`),
-which is the EC's own mailbox. See "Power limits are broken" below.
+There is no manual power-limit interface. Ports 0x72/0x73 are `CMS0`/`CMS1`
+(`OperationRegion(DEB0, SystemIO, 0x72, 0x02)`), the EC's own mailbox, but the
+firmware's power-limit writer `E002` does not use it - see "Power limits are not
+exposed" below.
 
 The DSDT's `OperationRegion(ECF2)` field declaration (around line 8766) names
 0xBB as MXCP and 0xBC as MICP. The firmware's WMDD method mirrors this:
@@ -101,7 +100,7 @@ are inverted, the driver has regressed to the wrong mapping.
 ## Power mode: the EPWR overlay
 
 Power mode cannot be done with EC IO. The mode lives in the AML integer `ECPM`
-(`Name (ECPM, 0x03)`), and `E004` ends with `PWMD = ECPM`: PWMD is an output the
+(`Name (ECPM, 0x03)`), and `E004` writes `PWMD = ECPM`: PWMD is an output the
 firmware publishes. Writing PWMD changes the number you read back and nothing
 else. `ECPM` is assigned only inside `WMCC` and `WMBF`, and both are broken, so
 on Linux `ECPM` is pinned at its default 3 (Performance) forever.
@@ -126,32 +125,40 @@ The table `E004` applies, on AC:
 | 2 | balanced | 90 / 115 / 100 W |
 | 3 | performance | 132 / 160 / 154 W |
 
-Empirical check, 24-thread load, cooling between runs: `performance` must peak
-around 159 W, `balanced` around 114 W, `low-power` around 59 W. If all three
-read ~159 W, the overlay is not loading and the driver is back to writing PWMD.
+Empirical check: load every CPU, cooling between runs, and read package power
+from RAPL. The three profiles must separate clearly; the absolute watts depend
+on thread count and on the sensor (RAPL `package-0` includes the whole socket,
+so it reads higher than the fast-PPT column). On this laptop `k10temp` exposes
+temperatures only - the only `power1_average` under `/sys/class/hwmon` is
+`amdgpu`, which is not CPU package power. If all three read the same, the
+overlay is not loading and the driver is back on PWMD.
 
 ```bash
 P=/sys/class/platform-profile/platform-profile-0/profile
-PW=$(ls /sys/class/hwmon/hwmon*/power1_average | head -1)   # k10temp PPT
+R=/sys/class/powercap/intel-rapl:0/energy_uj   # package-0, root only
+N=$(nproc)
 for m in performance low-power balanced; do
   echo $m | sudo tee $P >/dev/null
-  for i in $(seq 1 24); do timeout 9 bash -c 'while :; do :; done' & done
-  sleep 4; peak=0
-  for i in $(seq 1 10); do v=$(cat $PW); [ "$v" -gt "$peak" ] && peak=$v; sleep .5; done
-  echo "$m: $((peak/1000000))W"; wait
+  for i in $(seq 1 $N); do timeout 9 bash -c 'while :; do :; done' & done
+  sleep 2; peak=0
+  for i in $(seq 1 10); do
+    e1=$(sudo cat $R); sleep .5; e2=$(sudo cat $R)
+    w=$(( (e2 - e1) * 2 / 1000000 ))   # uJ per 0.5 s -> W
+    [ "$w" -gt "$peak" ] && peak=$w
+  done
+  echo "$m: ${peak}W"; wait
 done
 ```
 
-## Power limits are broken
+## Power limits are not exposed
 
-`power[1-6]_cap` writes succeed and do nothing. Capping `power1_cap` at 60 W
-still measures 159 W under load. The sub-code map (0x05/0x06/0x07/0x2E/0x32)
-matches the firmware's `E002`, but `E002` reaches them through `ALIB (0x0C,
-buffer)`, which is a message interface into the AMD SMU mailbox
-(`OperationRegion(A001, SystemIO, 0x80, 0x04)`, then a SystemMemory region at
-the AGRB base). The driver writes CMS0/CMS1 instead, where nothing is listening
-for power limits. Fixing this means implementing the SMU mailbox: `A018` spins
-on a handshake, so a wrong message id hangs. Not yet done.
+The firmware sets PL1/PL2/PL3 per profile from `E004`. There is no manual cap
+interface: `E002` sends limits through `ALIB (0x0C, buffer)`, a message into the
+AMD SMU mailbox (`OperationRegion(A001, SystemIO, 0x80, 0x04)`, then a
+SystemMemory region at the AGRB base). The EC `CMS0`/`CMS1` mailbox at
+`0x72`/`0x73` is a different transport, so the old `power[1-6]_cap` attributes
+wrote to nothing and have been removed. Implementing it means driving the SMU
+mailbox directly: `A018` spins on a handshake, so a wrong message id hangs.
 
 ## Why EC IO Elsewhere
 
@@ -192,7 +199,7 @@ static int emd_ec_read(struct device *dev, u8 reg, u8 *val)
 }
 ```
 
-`ec_read`/`ec_write` are exported by `CONFIG_ACPI_EC`. The ACPI EC driver serialises them internally; no extra locking needed. CMS mailbox writes (ports 0x72/0x73) bypass the EC driver and need their own udelay sequence.
+`ec_read`/`ec_write` are exported by `CONFIG_ACPI_EC`. The ACPI EC driver serialises them internally; no extra locking needed.
 
 ### hwmon chip info
 
@@ -268,17 +275,14 @@ make KCFLAGS="-Wall -Wextra"
 
 ```bash
 # Power mode
-echo balanced | sudo tee /sys/class/platform_profile/platform-profile-0/profile
-cat /sys/class/platform_profile/platform-profile-0/profile
+echo balanced | sudo tee /sys/class/platform-profile/platform-profile-0/profile
+cat /sys/class/platform-profile/platform-profile-0/profile
 
 # Fan (find hwmonN first: ls /sys/class/hwmon/)
 HWMON=/sys/class/hwmon/hwmonN
 cat $HWMON/fan1_input
 echo 1 | sudo tee $HWMON/fan_mode     # AUTO
 echo 2 | sudo tee $HWMON/fan_mode     # MAX - fans should audibly spin up
-
-# Power limits
-echo 15000000 | sudo tee $HWMON/power1_cap   # 15 W PL1
 
 # Battery charge
 echo 80 | sudo tee /sys/class/power_supply/BAT0/charge_control_end_threshold
@@ -334,7 +338,7 @@ emdoor-wmi: <subsystem>: <one-line description>
 | Don't | Why | Do |
 | --- | --- | --- |
 | Probe broken WMI methods | Generates `ACPI BIOS Error` every probe | Use EC IO for charge; only WMDA is well-formed. Power mode uses the EPWR overlay |
-| Write EC PWMD (0x7C) to change power mode | `E004` ends with `PWMD = ECPM`, so it is an output; the write is cosmetic and gets overwritten | Call EPWR, which writes `ECPM` and runs `E004` |
+| Write EC PWMD (0x7C) to change power mode | `E004` writes `PWMD = ECPM`, so it is an output; the write is cosmetic and gets overwritten | Call EPWR, which writes `ECPM` and runs `E004` |
 | Pulse EC RAM 0x78 as "ECWR" | `ECWR` is in `ECMM` (SystemMemory), not EC RAM; nothing reads offset 0x78 | Don't. There is no EC-side power-limit refresh |
 | Use a WMI GUID path as the primary sysfs target | Breaks userspace tools that look in `/sys/class/...` | Use hwmon / power_supply / platform_profile / led-class paths |
 | Add `force_load=1` to persistent config | Whitelist exists for a reason | Add DMI entry for new vendors |
@@ -360,9 +364,9 @@ cd ../ecwmi && make && sudo insmod ecwmi.ko
 sudo dmesg -w | grep -E 'emdoor|EmdAcpi|ecwmi'
 
 # Power mode
-cat /sys/class/platform_profile/platform-profile-0/profile
+cat /sys/class/platform-profile/platform-profile-0/profile
 
-# Fan + power limits
+# Fan
 HWMON=/sys/class/hwmon/hwmonN
 cat $HWMON/fan1_input
 echo 1 | sudo tee $HWMON/fan_mode

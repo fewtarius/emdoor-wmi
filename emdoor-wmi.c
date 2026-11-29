@@ -7,13 +7,11 @@
  * parses cleanly under Linux ACPICA).
  *
  *   - emdoor-power      platform device `emdoor-power`
- *       platform_profile: low-power / balanced / performance (EC PWMD)
+ *       platform_profile: low-power / balanced / performance via the
+ *           EPWR SSDT overlay (see emd_power_init)
  *       hwmon `emdoor_fan`:
  *           fan1_input (RPM from EC FN1H/FN1L)
  *           fan_mode   (custom: 1=AUTO, 2=MAX via EC TLID)
- *           power[1-6]_cap (write-only, microWatts via EC CMS mailbox):
- *             power1=PL1, power2=PL2, power3=PL3,
- *             power4=PL1_DUP, power5=SYS_PL, power6=GPU_PL
  *       On probe, sets fan TLID to EMD_FAN_AUTO so the EC defaults
  *       to AUTO at boot regardless of what the firmware last had.
  *
@@ -26,17 +24,22 @@
  *       6 multicolor LED class devices (4 keyboard zones + 2 side bars)
  *       mode control surface on `emdoor:rgb:mode` LED class device
  *
- * Why EC IO only for power and charge?
+ * Why EC IO for charge, an SSDT overlay for power?
  *
  * 14 of the 15 EmdAcpi WMxx methods declare a 63-bit BufferField at
  * offset 0x20 of an 8-byte argument buffer, which is structurally
  * out-of-bounds. Linux ACPICA rejects the declaration with
  * AE_AML_BUFFER_LIMIT before any case body runs and emits a kernel
  * log error every probe; the unreferenced field is dead code. We
- * cannot patch the BIOS or relax ACPICA. WMBF (power) and WMDD
- * (charge) are both in this set, so we talk to the EC directly.
- * WMDA uses a 0x50-byte local buffer and parses cleanly, so we keep
- * the WMI driver for the keyboard.
+ * cannot patch the BIOS or relax ACPICA.
+ *
+ *   - WMDD (charge): the EC's MXCP/MICP registers carry the same
+ *     values, so we talk to the EC directly.
+ *   - WMCC/WMBF (power): there is no EC equivalent. We load a fixed
+ *     copy of WMCC as \_SB.EWMI.EPWR (aml/epwr-fixed.asl), which
+ *     writes ECPM and runs E004. See emd_power_init below.
+ *   - WMDA (keyboard): uses a 0x50-byte local buffer and parses
+ *     cleanly, so we keep the WMI driver for the keyboard.
  *
  * Copyright (C) 2026 fewtarius
  */
@@ -49,7 +52,6 @@
 #include <linux/device.h>
 #include <linux/dmi.h>
 #include <linux/hwmon.h>
-#include <linux/io.h>
 #include <linux/kernel.h>
 #include <linux/led-class-multicolor.h>
 #include <linux/leds.h>
@@ -151,35 +153,11 @@ static int emd_dmi_check(void)
 #define EMD_EC_REG_MXCP			0xBB
 #define EMD_EC_REG_MICP			0xBC
 
-/* CMS mailbox for power-limit writes (I/O ports 0x72/0x73). */
-#define EMD_CMS_CMD_PORT		0x72
-#define EMD_CMS_DATA_PORT		0x73
-#define EMD_CMS_ALIB_CMD		0x0C
-
-/*
- * Power limit register map (CMS mailbox ALIB cmd 0x0C):
- *   0x05 = PL1     sustained power limit
- *   0x06 = PL2     short turbo limit
- *   0x07 = PL3     peak power limit
- *   0x2E = PL1_DUP PL1 duplicate (some firmware mirrors PL1 here)
- *   0x32 = SYS_PL  system total power limit
- *   0x13 = GPU_PL  GPU power limit
- *
- * All values in milliwatts on the wire; hwmon exposes them as
- * microWatts to match the kernel's powerN_cap convention.
- */
-#define EMD_PL_REG_PL1			0x05
-#define EMD_PL_REG_PL2			0x06
-#define EMD_PL_REG_PL3			0x07
-#define EMD_PL_REG_PL1_DUP		0x2E
-#define EMD_PL_REG_SYS_PL		0x32
-#define EMD_PL_REG_GPU_PL		0x13
-
 /* Fan mode values (EC TLID register). */
 #define EMD_FAN_AUTO			1
 #define EMD_FAN_MAX			2
 
-/* Power profile values (EC PWMD register). */
+/* Power profile values (ECPM enumeration). */
 #define EMD_POWER_PROFILE_QUIET		1
 #define EMD_POWER_PROFILE_BALANCE	2
 #define EMD_POWER_PROFILE_PERF		3
@@ -206,16 +184,6 @@ static int emd_ec_write(struct device *dev, u8 reg, u8 val)
 	if (ret)
 		dev_err(dev, "EC write 0x%02x=%02x failed: %d\n", reg, val, ret);
 	return ret;
-}
-
-static void emd_cms_write(u8 reg, u32 value)
-{
-	outb(EMD_CMS_ALIB_CMD, EMD_CMS_CMD_PORT);
-	udelay(1);
-	outb(reg, EMD_CMS_DATA_PORT);
-	udelay(1);
-	outl(value, EMD_CMS_DATA_PORT);
-	udelay(10);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -305,7 +273,7 @@ struct emd_power_priv {
  * ECPM and then calls E004, which applies the AMD power limits for that mode
  * and mirrors the value into EC PWMD (0x7C).
  *
- * Writing PWMD directly does nothing. E004 ends with "PWMD = ECPM", so PWMD
+ * Writing PWMD directly does nothing. E004 writes "PWMD = ECPM", so PWMD
  * is an output the firmware publishes, not an input: every write we make
  * there is overwritten by the next E004 (EC availability at boot/resume,
  * battery events, lid). With ECPM unchanged the limits never move. Measured
@@ -494,24 +462,9 @@ static umode_t emd_hwmon_is_visible(const void *drvdata,
 				    enum hwmon_sensor_types type,
 				    u32 attr, int channel)
 {
-	switch (type) {
-	case hwmon_fan:
-		switch (attr) {
-		case hwmon_fan_input:
-			return 0444;
-		default:
-			return 0;
-		}
-	case hwmon_power:
-		switch (attr) {
-		case hwmon_power_cap:
-			return 0200;	/* write-only */
-		default:
-			return 0;
-		}
-	default:
-		return 0;
-	}
+	if (type == hwmon_fan && attr == hwmon_fan_input)
+		return 0444;
+	return 0;
 }
 
 static int emd_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
@@ -530,34 +483,9 @@ static int emd_hwmon_read(struct device *dev, enum hwmon_sensor_types type,
 	return -EOPNOTSUPP;
 }
 
-static int emd_hwmon_write(struct device *dev, enum hwmon_sensor_types type,
-			   u32 attr, int channel, long val)
-{
-	static const u8 pl_regs[] = {
-		[0] = EMD_PL_REG_PL1,
-		[1] = EMD_PL_REG_PL2,
-		[2] = EMD_PL_REG_PL3,
-		[3] = EMD_PL_REG_PL1_DUP,
-		[4] = EMD_PL_REG_SYS_PL,
-		[5] = EMD_PL_REG_GPU_PL,
-	};
-
-	if (type == hwmon_power && attr == hwmon_power_cap) {
-		/* hwmon is microWatts; CMS mailbox is milliwatts. */
-		if (val < 0 || val > (long)(UINT_MAX / 1000) * 1000)
-			return -EINVAL;
-		if (channel < 0 || channel >= ARRAY_SIZE(pl_regs))
-			return -EINVAL;
-		emd_cms_write(pl_regs[channel], (u32)(val / 1000));
-		return 0;
-	}
-	return -EOPNOTSUPP;
-}
-
 static const struct hwmon_ops emd_hwmon_ops = {
 	.is_visible = emd_hwmon_is_visible,
 	.read = emd_hwmon_read,
-	.write = emd_hwmon_write,
 };
 
 static const u32 emd_hwmon_fan_config[] = {
@@ -570,24 +498,8 @@ static const struct hwmon_channel_info emd_hwmon_fan_info = {
 	.config = emd_hwmon_fan_config,
 };
 
-static const u32 emd_hwmon_power_config[] = {
-	HWMON_P_CAP,	/* power1 PL1 */
-	HWMON_P_CAP,	/* power2 PL2 */
-	HWMON_P_CAP,	/* power3 PL3 */
-	HWMON_P_CAP,	/* power4 PL1_DUP */
-	HWMON_P_CAP,	/* power5 SYS_PL */
-	HWMON_P_CAP,	/* power6 GPU_PL */
-	0,
-};
-
-static const struct hwmon_channel_info emd_hwmon_power_info = {
-	.type = hwmon_power,
-	.config = emd_hwmon_power_config,
-};
-
 static const struct hwmon_channel_info * const emd_hwmon_info[] = {
 	&emd_hwmon_fan_info,
-	&emd_hwmon_power_info,
 	NULL,
 };
 
@@ -1514,8 +1426,8 @@ static struct wmi_driver emd_kbd_driver = {
 
 /*
  * Module initialization - registers 3 drivers in dependency order:
- *   1. emdoor-power   - platform_profile + hwmon (fan1_input + fan_mode +
- *                       power[1-6]_cap) on platform device `emdoor-power`
+ *   1. emdoor-power   - platform_profile (EPWR) + hwmon (fan1_input +
+ *                       fan_mode) on platform device `emdoor-power`
  *   2. emdoor-charge  - power_supply extension on BAT0 with
  *                       charge_control_{start,end}_threshold on platform
  *                       device `emdoor-charge`
